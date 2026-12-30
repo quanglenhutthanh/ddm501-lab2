@@ -108,10 +108,15 @@ def analyze(reports_dir: Union[str, Path] = REPORTS_DIR) -> pd.DataFrame:
     plot_rmse(runs, figures / "cv_rmse.png")
     plot_tradeoff(runs, figures / "tradeoff.png")
 
-    best = runs.sort_values("cv_rmse_mean")["run_name"].iloc[0]
+    ranking = runs.sort_values("cv_rmse_mean")["run_name"].tolist()
     baseline = runs.loc[runs["model_type"] == "baseline", "run_name"]
-    references = list(dict.fromkeys([best, *baseline]))
-    comparison = pd.concat([compare_folds(folds, name) for name in references])
+    references = list(dict.fromkeys([ranking[0], *baseline]))
+    tables = [compare_folds(folds, name) for name in references]
+    # Neighbours in the ranking: is each step down larger than chance?
+    for better, worse in zip(ranking, ranking[1:]):
+        if better not in references:
+            tables.append(compare_folds(folds[folds["run_name"].isin([better, worse])], better))
+    comparison = pd.concat(tables)
     comparison.to_csv(reports_dir / "fold_comparison.csv", index=False)
     return comparison
 

@@ -20,6 +20,7 @@ x-airflow: &airflow
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?run ./scripts/create_env.sh first}@postgres/airflow
     AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?run ./scripts/create_env.sh first}
     AIRFLOW__WEBSERVER__WORKERS: "2"
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Ho_Chi_Minh
     PYTHONPATH: /opt/airflow
     MLFLOW_TRACKING_URI: http://mlflow:5000
     DATA_DIR: /opt/airflow/data
