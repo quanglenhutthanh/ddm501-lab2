@@ -53,23 +53,24 @@ CV_FOLDS = 5
 # Available model types: 'svd', 'nmf', 'knn', and 'baseline' as a reference
 DEFAULT_MODEL_TYPE = "svd"
 
-# Hyperparameters used by the pipeline and the weekly DAG
+# Hyperparameters used by the pipeline and the weekly DAG: for each model type, the
+# configuration with the lowest cross-validation RMSE in reports/experiments.csv
 MODEL_CONFIGS = {
     "svd": {
         "n_factors": 100,
-        "n_epochs": 20,
+        "n_epochs": 50,
         "lr_all": 0.005,
-        "reg_all": 0.02,
+        "reg_all": 0.1,
     },
     "nmf": {
-        "n_factors": 50,
-        "n_epochs": 50,
+        "n_factors": 15,
+        "n_epochs": 100,
     },
     "knn": {
         "k": 40,
         "sim_options": {
-            "name": "cosine",
-            "user_based": True,
+            "name": "msd",
+            "user_based": False,
         },
     },
     "baseline": {},

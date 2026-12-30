@@ -2,185 +2,151 @@
 # Docker Compose for ML Pipeline with MLflow and Airflow
 # DDM501 - Lab 2: ML Pipeline & Experiment Tracking
 #
-# TODO: Complete the service configurations
+# Create .env first: ./scripts/create_env.sh
 # =============================================================================
 
-version: '3.8'
+name: ddm501-lab2
+
+# Settings shared by all Airflow containers
+x-airflow: &airflow
+  image: ddm501-lab2-airflow
+  build:
+    context: .
+    dockerfile: docker/airflow/Dockerfile
+  environment: &airflow-environment
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?run ./scripts/create_env.sh first}
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?run ./scripts/create_env.sh first}@postgres/airflow
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:?run ./scripts/create_env.sh first}
+    AIRFLOW__WEBSERVER__WORKERS: "2"
+    PYTHONPATH: /opt/airflow
+    MLFLOW_TRACKING_URI: http://mlflow:5000
+    DATA_DIR: /opt/airflow/data
+    PIPELINE_RUNS_DIR: /opt/airflow/runs
+    MPLCONFIGDIR: /tmp/matplotlib
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./pipeline:/opt/airflow/pipeline:ro
+    - ./experiments:/opt/airflow/experiments:ro
+    - ./tests:/opt/airflow/tests:ro
+    - ./pytest.ini:/opt/airflow/pytest.ini:ro
+    # Only read to store the git commit with each MLflow run
+    - ./.git:/opt/airflow/.git:ro
+    - airflow_logs:/opt/airflow/logs
+    - pipeline_data:/opt/airflow/data
+    - pipeline_runs:/opt/airflow/runs
 
 services:
   # ===========================================================================
-  # MLflow Tracking Server
-  # ===========================================================================
-  # TODO 1: Configure MLflow service
-  # 
-  # Requirements:
-  # - Use image: ghcr.io/mlflow/mlflow:v2.9.2
-  # - Expose port 5000
-  # - Mount ./mlruns to /mlflow/mlruns for artifact storage
-  # - Set environment variables for backend and artifact store
-  # - Command to start server with SQLite backend
-  
-  mlflow:
-    image: ghcr.io/mlflow/mlflow:v2.9.2
-    container_name: mlflow-server
-    ports:
-      - "5000:5000"
-    volumes:
-      - ./mlruns:/mlflow/mlruns
-      - ./mlflow.db:/mlflow/mlflow.db
-    environment:
-      - MLFLOW_TRACKING_URI=http://localhost:5000
-    command: >
-      mlflow server
-      --backend-store-uri sqlite:///mlflow/mlflow.db
-      --default-artifact-root /mlflow/mlruns
-      --host 0.0.0.0
-      --port 5000
-    restart: unless-stopped
-
-  # ===========================================================================
-  # PostgreSQL Database (for Airflow)
+  # PostgreSQL: one database for Airflow, one for MLflow
   # ===========================================================================
   postgres:
     image: postgres:15-alpine
-    container_name: airflow-postgres
     environment:
       POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./scripts/create_env.sh first}
       POSTGRES_DB: airflow
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/create-databases.sh:/docker-entrypoint-initdb.d/create-databases.sh:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "airflow"]
-      interval: 10s
-      retries: 5
+      # TCP, because during initialization Postgres only listens on its socket
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "airflow", "-d", "mlflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   # ===========================================================================
-  # TODO 2: Configure Airflow Webserver
+  # MLflow Tracking Server
   # ===========================================================================
-  # Requirements:
-  # - Use image: apache/airflow:2.8.0
-  # - Expose port 8080
-  # - Mount ./dags to /opt/airflow/dags
-  # - Mount ./pipeline to /opt/airflow/pipeline
-  # - Set environment variables for database connection
-  # - Depends on postgres and airflow-init
-  
-  airflow-webserver:
-    image: apache/airflow:2.8.0
-    container_name: airflow-webserver
+  mlflow:
+    image: ddm501-lab2-mlflow
+    build:
+      context: .
+      dockerfile: docker/mlflow/Dockerfile
     depends_on:
       postgres:
         condition: service_healthy
-      airflow-init:
-        condition: service_completed_successfully
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${MLFLOW_PORT:-5000}:5000"
     volumes:
-      - ./dags:/opt/airflow/dags
-      - ./pipeline:/opt/airflow/pipeline
-      - ./logs:/opt/airflow/logs
+      - mlflow_artifacts:/mlflow/artifacts
     environment:
-      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
-      - AIRFLOW__CORE__FERNET_KEY=your-fernet-key-here
-      - AIRFLOW__WEBSERVER__SECRET_KEY=your-secret-key-here
-      - AIRFLOW__CORE__LOAD_EXAMPLES=false
-      - MLFLOW_TRACKING_URI=http://mlflow:5000
-    command: webserver
+      MLFLOW_BACKEND_STORE_URI: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD:?run ./scripts/create_env.sh first}@postgres/mlflow
+    # Clients send artifacts over HTTP, so they need no access to this volume
+    command: >
+      mlflow server
+      --artifacts-destination /mlflow/artifacts
+      --host 0.0.0.0
+      --port 5000
+      --workers 2
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
-      interval: 30s
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://localhost:5000/health', timeout=5)"]
+      interval: 10s
       timeout: 10s
       retries: 5
+      start_period: 60s
     restart: unless-stopped
 
   # ===========================================================================
-  # TODO 3: Configure Airflow Scheduler
-  # ===========================================================================
-  # Requirements:
-  # - Similar to webserver but runs scheduler command
-  # - No port exposure needed
-  # - Same volume mounts and environment variables
-  
-  airflow-scheduler:
-    image: apache/airflow:2.8.0
-    container_name: airflow-scheduler
-    depends_on:
-      postgres:
-        condition: service_healthy
-      airflow-init:
-        condition: service_completed_successfully
-    volumes:
-      - ./dags:/opt/airflow/dags
-      - ./pipeline:/opt/airflow/pipeline
-      - ./logs:/opt/airflow/logs
-    environment:
-      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
-      - AIRFLOW__CORE__FERNET_KEY=your-fernet-key-here
-      - AIRFLOW__CORE__LOAD_EXAMPLES=false
-      - MLFLOW_TRACKING_URI=http://mlflow:5000
-    command: scheduler
-    restart: unless-stopped
-
-  # ===========================================================================
-  # Airflow Initialization
+  # Airflow
   # ===========================================================================
   airflow-init:
-    image: apache/airflow:2.8.0
-    container_name: airflow-init
+    <<: *airflow
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres/airflow
-      - AIRFLOW__CORE__FERNET_KEY=your-fernet-key-here
-    volumes:
-      - ./dags:/opt/airflow/dags
-    command: >
-      bash -c "
-        airflow db init &&
-        airflow users create \
-          --username admin \
-          --password admin \
-          --firstname Admin \
-          --lastname User \
-          --role Admin \
-          --email admin@example.com || true
-      "
+      <<: *airflow-environment
+      ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?run ./scripts/create_env.sh first}
+    entrypoint: ["/bin/bash", "-ec"]
+    # "users create" succeeds without changes if the user already exists
+    command:
+      - |
+        airflow db migrate
+        airflow users create --username "$$ADMIN_USER" --password "$$ADMIN_PASSWORD" \
+          --firstname Admin --lastname User --role Admin --email admin@example.com
+    restart: "no"
 
-  # ===========================================================================
-  # ML Pipeline Application (Optional - for running pipeline)
-  # ===========================================================================
-  # TODO 4: Configure ML Pipeline service (BONUS)
-  # 
-  # This service can be used to run the pipeline manually
-  # or for testing purposes
-  
-  # ml-pipeline:
-  #   build: .
-  #   container_name: ml-pipeline
-  #   volumes:
-  #     - ./pipeline:/app/pipeline
-  #     - ./experiments:/app/experiments
-  #     - ./models:/app/models
-  #   environment:
-  #     - MLFLOW_TRACKING_URI=http://mlflow:5000
-  #   depends_on:
-  #     - mlflow
-  #   command: python -m pipeline.run_pipeline
+  airflow-webserver:
+    <<: *airflow
+    command: webserver
+    depends_on: &airflow-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on: *airflow-depends-on
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
 
 # =============================================================================
-# Volumes
+# Volumes: kept by "docker compose down", removed by "docker compose down -v"
 # =============================================================================
 volumes:
   postgres_data:
-
-# =============================================================================
-# Networks (optional - for better isolation)
-# =============================================================================
-# networks:
-#   mlops-network:
-#     driver: bridge
+  mlflow_artifacts:
+  airflow_logs:
+  pipeline_data:
+  pipeline_runs:
