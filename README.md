@@ -218,8 +218,8 @@ The ports and passwords of the Docker services are in `.env`.
 
 | Name | GitHub | Contribution |
 |---|---|---|
-| Đỗ Hoàng Tỷ Phú | [@dofu18](https://github.com/dofu18) | |
-| Bùi Đặng Minh Quân | [@quanminhdangbui1](https://github.com/quanminhdangbui1) | |
+| Đỗ Hoàng Tỷ Phú | [@dofu18](https://github.com/dofu18) | First version of training, evaluation and MLflow experiments, MLflow server script |
+| Bùi Đặng Minh Quân | [@quanminhdangbui1](https://github.com/quanminhdangbui1) | Data stages, final training, evaluation and registry, Airflow DAG, Docker Compose, tests, experiment report, README |
 | Lê Nhựt Thanh Quang | [@quanglenhutthanh](https://github.com/quanglenhutthanh) | First version of training, evaluation and MLflow experiments, MLflow server script |
 | Nguyễn Xuân Trường | [@truong0204](https://github.com/truong0204) | Data stages, final training, evaluation and registry, Airflow DAG, Docker Compose, tests, experiment report, README |
 
