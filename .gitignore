@@ -1,23 +1,17 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
 venv/
-env/
+.venv/
+
+# Secrets
 .env
 
-# Distribution
-dist/
-build/
-*.egg-info/
-
-# IDE
+# IDE and OS
 .idea/
 .vscode/
-*.swp
-*.swo
+.DS_Store
+Thumbs.db
 
 # Testing
 .pytest_cache/
@@ -26,38 +20,24 @@ htmlcov/
 
 # MLflow
 mlruns/
-mlflow.db
 mlartifacts/
+*.db
 
 # Airflow
 logs/
-airflow.db
 airflow.cfg
 webserver_config.py
 
-# Models (large files)
-models/*.pkl
+# MovieLens data, and models that contain it, must not be redistributed
+data/
+*.data
+*.pkl
 !models/.gitkeep
 
-# Data
-data/
-*.csv
-
-# Artifacts
+# Temporary output
 artifacts/
-*.png
-*.jpg
-
-# Reports
-experiment_report.md
-
-# Temporary
-/tmp/
 *.tmp
 
-# Docker
-.docker/
-
-# OS
-.DS_Store
-Thumbs.db
+# Assignment files
+*.docx
+PROMPT_LAB2.md
