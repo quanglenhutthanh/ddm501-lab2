@@ -113,6 +113,22 @@ class TestTraining:
         assert mlflow.search_runs()["tags.mlflow.runName"].tolist() == ["from_config"]
 
 
+def test_experiment_created_by_a_parallel_task(mlflow_db, monkeypatch):
+    """Runs must not go to 'Default' if another task creates the experiment first."""
+    uri = mlflow.get_tracking_uri()
+    expected = MlflowClient().create_experiment("parallel")
+    find = MlflowClient.get_experiment_by_name
+    answers = [None]  # The first search happens before the other task is done
+
+    def find_too_early(self, name):
+        return answers.pop() if answers else find(self, name)
+
+    monkeypatch.setattr(MlflowClient, "get_experiment_by_name", find_too_early)
+    training.setup_mlflow(uri, "parallel")
+    with mlflow.start_run() as run:
+        assert run.info.experiment_id == expected
+
+
 class TestEvaluation:
     def test_empty_test_set(self, split):
         with pytest.raises(ValueError, match="empty"):

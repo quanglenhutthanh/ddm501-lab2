@@ -74,7 +74,11 @@ def setup_mlflow(
         experiment_name: Name of the experiment
     """
     mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment(experiment_name)
+    experiment = mlflow.set_experiment(experiment_name)
+    # If parallel tasks create the experiment at the same time, the call above
+    # returns it without activating it, and runs would go to "Default". Selecting
+    # it by ID always activates it.
+    mlflow.set_experiment(experiment_id=experiment.experiment_id)
     logger.info(f"MLflow configured: URI={tracking_uri}, Experiment={experiment_name}")
 
 
