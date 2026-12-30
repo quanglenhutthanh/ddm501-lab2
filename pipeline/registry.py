@@ -4,354 +4,326 @@ Model Registry Stage for ML Pipeline.
 This module handles:
 - Finding the best model from experiments
 - Registering models to MLflow Model Registry
-- Managing model versions and stages
+- Promoting a model version to champion
 
-TODO: Complete the functions marked with TODO.
+The starter code used the stages 'Staging' and 'Production'. MLflow has
+deprecated them, so the version in use is marked with the alias 'champion'.
 """
 
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 import mlflow
+from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
 
-from pipeline.config import MLFLOW_EXPERIMENT_NAME
+from pipeline.config import (
+    CHAMPION_ALIAS,
+    CV_FOLDS,
+    MLFLOW_EXPERIMENT_NAME,
+    RANDOM_STATE,
+    REGISTERED_MODEL_NAME,
+    TEST_SIZE,
+)
+from pipeline.evaluation import evaluate_model
+from pipeline.exceptions import RegistryError
+from pipeline.training import MODEL_PATH_IN_RUN, load_trained_model
 
-# Setup logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Alias of the version in Production: models:/movie-rating-model@champion
-PRODUCTION_ALIAS = "champion"
+# Smaller differences are rounding noise, for example between two processor types
+MIN_IMPROVEMENT = 1e-6
+
+# Runs can only be compared if they used the same data, split and folds
+COMPARABLE_PARAMS = {
+    "seed": str(RANDOM_STATE),
+    "test_size": str(TEST_SIZE),
+    "cv_folds": str(CV_FOLDS),
+}
 
 
 # =============================================================================
-# TODO 1: Implement find_best_run function
+# Finding runs
 # =============================================================================
-def find_best_run(
-    experiment_name: str = MLFLOW_EXPERIMENT_NAME,
-    metric: str = "rmse",
-    ascending: bool = True
-) -> Dict[str, Any]:
-    """
-    Find the best run from an experiment based on a metric.
-    
-    TODO: Implement this function with the following requirements:
-    
-    1. Get the MLflow client
-    2. Get the experiment by name
-    3. Search runs and order by the specified metric
-    4. Return information about the best run
-    
-    Args:
-        experiment_name: Name of the MLflow experiment
-        metric: Metric to optimize (default: 'rmse')
-        ascending: If True, lower is better (default: True for RMSE)
-        
-    Returns:
-        Dictionary with best run information:
-        {
-            'run_id': str,
-            'metrics': dict,
-            'params': dict,
-            'artifact_uri': str
-        }
-        
-    Example:
-        best = find_best_run(metric='rmse', ascending=True)
-        print(f"Best RMSE: {best['metrics']['rmse']}")
-    """
+def _search_valid_runs(
+    experiment_name: str, metric: str, data_sha256: Optional[str] = None
+) -> List[Any]:
+    """Return finished and evaluated runs, newest first."""
     client = MlflowClient()
     experiment = client.get_experiment_by_name(experiment_name)
     if experiment is None:
-        raise ValueError(f"Experiment '{experiment_name}' not found")
+        raise RegistryError(f"Experiment '{experiment_name}' not found")
 
-    order = "ASC" if ascending else "DESC"
-    runs = client.search_runs(
-        experiment_ids=[experiment.experiment_id],
-        # Skip failed runs and runs that were not created by train_model
-        filter_string="attributes.status = 'FINISHED' and params.model_type != ''",
-        # TODO 1: thay "" bằng chuỗi sắp xếp, ví dụ "metrics.rmse ASC",
-        #         nhưng dùng biến metric và order (f-string)
-        order_by=[""],
-        max_results=1,
-    )
-    if not runs or metric not in runs[0].data.metrics:
-        raise ValueError(f"No finished run with '{metric}' in '{experiment_name}'")
+    conditions = ["attributes.status = 'FINISHED'"]
+    conditions += [f"params.{name} = '{value}'" for name, value in COMPARABLE_PARAMS.items()]
+    if data_sha256:
+        conditions.append(f"tags.data_sha256 = '{data_sha256}'")
 
-    best_run = runs[0]
+    runs, page_token = [], None
+    while True:
+        page = client.search_runs(
+            [experiment.experiment_id],
+            filter_string=" and ".join(conditions),
+            order_by=["attributes.start_time DESC"],
+            page_token=page_token,
+        )
+        runs.extend(page)
+        page_token = page.token
+        if not page_token:
+            break
+
+    return [
+        run for run in runs
+        if "data_sha256" in run.data.tags
+        and all(math.isfinite(run.data.metrics.get(name, math.nan)) for name in (metric, "test_rmse"))
+    ]
+
+
+def _run_info(run: Any) -> Dict[str, Any]:
     return {
-        "run_id": best_run.info.run_id,
-        "metrics": best_run.data.metrics,
-        "params": best_run.data.params,
-        "artifact_uri": best_run.info.artifact_uri,
+        "run_id": run.info.run_id,
+        "metrics": run.data.metrics,
+        "params": run.data.params,
+        "tags": run.data.tags,
+        "artifact_uri": run.info.artifact_uri,
     }
 
 
+def find_best_run(
+    experiment_name: str = MLFLOW_EXPERIMENT_NAME,
+    metric: str = "cv_rmse_mean",
+    ascending: bool = True,
+    data_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Find the best run from an experiment based on a metric.
+
+    Only finished and evaluated runs on the same data are compared. Of equally
+    good runs the oldest wins, so repeating a training does not change the result.
+
+    Args:
+        experiment_name: Name of the MLflow experiment
+        metric: Metric to optimize (default: 'cv_rmse_mean')
+        ascending: If True, lower is better (default: True for RMSE)
+        data_sha256: Data the runs must have used. Defaults to that of the newest run
+
+    Returns:
+        Dictionary with run_id, metrics, params, tags and artifact_uri
+
+    Raises:
+        RegistryError: If there is no valid run
+    """
+    runs = _search_valid_runs(experiment_name, metric, data_sha256)
+    if not runs:
+        raise RegistryError(f"No valid runs found in experiment '{experiment_name}'")
+
+    data_sha256 = data_sha256 or runs[0].data.tags["data_sha256"]
+    sign = 1 if ascending else -1
+    best = min(
+        (run for run in runs if run.data.tags["data_sha256"] == data_sha256),
+        key=lambda run: (round(sign * run.data.metrics[metric], 6), run.info.start_time),
+    )
+    return _run_info(best)
+
+
+def compare_runs(
+    experiment_name: str = MLFLOW_EXPERIMENT_NAME,
+    metric: str = "cv_rmse_mean",
+    top_n: int = 5
+) -> List[Dict[str, Any]]:
+    """
+    Get top N runs from an experiment.
+
+    Args:
+        experiment_name: Name of the experiment
+        metric: Metric to sort by, lower is better
+        top_n: Number of runs to return
+
+    Returns:
+        List of run information sorted by metric
+    """
+    runs = _search_valid_runs(experiment_name, metric)
+    return [_run_info(run) for run in sorted(runs, key=lambda r: r.data.metrics[metric])[:top_n]]
+
+
 # =============================================================================
-# TODO 2: Implement register_model function
+# Registering and promoting
 # =============================================================================
-def register_model(
-    run_id: str,
-    model_name: str,
-    artifact_path: str = "model"
-) -> str:
+def register_model(run_id: str, model_name: str, artifact_path: str = MODEL_PATH_IN_RUN) -> str:
     """
     Register a model from an MLflow run to the Model Registry.
-    
-    TODO: Implement this function with the following requirements:
-    
-    1. Create the model URI from the run_id
-    2. Register the model using mlflow.register_model()
-    3. Return the model version
-    
+
+    A run is registered only once: if it already has a version, that one is returned.
+
     Args:
         run_id: MLflow run ID containing the model
         model_name: Name for the registered model
         artifact_path: Path to the model artifact within the run
-        
+
     Returns:
         Version number of the registered model (as string)
-        
-    Example:
-        version = register_model(run_id, "movie-rating-model")
-        print(f"Registered model version: {version}")
     """
-    # MLflow does not check this: it would register a version that cannot be loaded
-    if not MlflowClient().list_artifacts(run_id, artifact_path):
-        raise ValueError(f"Run {run_id} has no model in '{artifact_path}'")
+    for existing in MlflowClient().search_model_versions(f"name = '{model_name}'"):
+        if existing.run_id == run_id:
+            logger.info(f"Run {run_id} is already {model_name} version {existing.version}")
+            return str(existing.version)
 
-    # TODO 2: tạo model_uri dạng "runs:/<run_id>/<artifact_path>" (f-string),
-    #         rồi gọi result = mlflow.register_model(model_uri, model_name)
-
-    logger.info(f"Registered {model_name} version {result.version}")
-    return result.version
+    result = mlflow.register_model(f"runs:/{run_id}/{artifact_path}", model_name)
+    logger.info(f"Model registered: {model_name} version {result.version}")
+    return str(result.version)
 
 
-# =============================================================================
-# TODO 3: Implement transition_model_stage function
-# =============================================================================
-def transition_model_stage(
-    model_name: str,
-    version: str,
-    stage: str = "Production"
-) -> None:
+def transition_model_stage(model_name: str, version: str, stage: str = CHAMPION_ALIAS) -> None:
     """
-    Transition a model version to a new stage.
-    
-    TODO: Implement this function with the following requirements:
-    
-    1. Create MLflow client
-    2. Transition the model version to the specified stage
-    3. Log the transition
-    
+    Give a model version an alias, taking it away from the version that had it.
+
     Args:
         model_name: Name of the registered model
-        version: Version number to transition
-        stage: Target stage ('Staging', 'Production', 'Archived')
-        
-    Valid stages:
-        - 'None': No stage
-        - 'Staging': For testing
-        - 'Production': For production use
-        - 'Archived': Retired models
-        
-    Example:
-        transition_model_stage("movie-rating-model", "1", "Production")
+        version: Version number to promote
+        stage: Alias to set (the name comes from the starter code)
+    """
+    MlflowClient().set_registered_model_alias(model_name, stage, version)
+    logger.info(f"Model {model_name} v{version} is now '{stage}'")
+
+
+def get_production_model(
+    model_name: str = REGISTERED_MODEL_NAME, stage: str = CHAMPION_ALIAS
+) -> Optional[Dict[str, Any]]:
+    """
+    Get the model version currently in use.
+
+    Args:
+        model_name: Name of the registered model
+        stage: Alias of the version in use
+
+    Returns:
+        Dictionary with name, version, stage and run_id, or None if there is none
     """
     client = MlflowClient()
+    try:
+        registered = client.get_registered_model(model_name)
+    except MlflowException as e:
+        if e.error_code == "RESOURCE_DOES_NOT_EXIST":
+            return None
+        raise  # For example a server problem: must not look like "no champion"
+    if stage not in registered.aliases:
+        return None
 
-    # TODO 3: gọi client.transition_model_version_stage(...) với 4 đối số:
-    #         name, version, stage, và archive_existing_versions=archive_existing
-    archive_existing = stage in ("Staging", "Production")
-
-    if stage == "Production":
-        # Stages are deprecated since MLflow 2.9, aliases replace them
-        client.set_registered_model_alias(model_name, PRODUCTION_ALIAS, version)
-
-    logger.info(f"{model_name} version {version} is now in {stage}")
+    version = client.get_model_version_by_alias(model_name, stage)
+    return {
+        "name": model_name,
+        "version": str(version.version),
+        "stage": stage,
+        "run_id": version.run_id,
+    }
 
 
-# =============================================================================
-# TODO 4: Implement register_best_model function (combines all above)
-# =============================================================================
+def _champion_rmse(champion: Dict[str, Any], best_run: Dict[str, Any], testset: Optional[List]) -> float:
+    """Return the champion's RMSE on the test set that the new model was evaluated on."""
+    client = MlflowClient()
+    champion_run = _run_info(client.get_run(champion["run_id"]))
+
+    same_data = champion_run["tags"].get("data_sha256") == best_run["tags"]["data_sha256"]
+    same_split = all(
+        champion_run["params"].get(name) == best_run["params"][name] for name in ("seed", "test_size")
+    )
+    if same_data and same_split:
+        return champion_run["metrics"]["test_rmse"]
+
+    if testset is None:
+        raise RegistryError(
+            "The data has changed since the champion was trained. "
+            "Pass the new test set, so that the champion can be evaluated on it."
+        )
+    model = load_trained_model(champion["run_id"])
+    rmse = evaluate_model(model, testset, champion["run_id"], log_to_mlflow=False)["rmse"]
+    note = (
+        f"RMSE {rmse:.6f} on the test set of data {best_run['tags']['data_sha256'][:12]}. "
+        "This model may have been trained on some of these ratings, "
+        "so its result can look better than it is."
+    )
+    logger.warning(f"Champion v{champion['version']} evaluated again: {note}")
+    client.set_model_version_tag(champion["name"], champion["version"], "reevaluation", note)
+    return rmse
+
+
 def register_best_model(
     experiment_name: str = MLFLOW_EXPERIMENT_NAME,
-    model_name: str = "movie-rating-model",
-    metric: str = "rmse",
-    stage: str = "Production"
+    model_name: str = REGISTERED_MODEL_NAME,
+    metric: str = "cv_rmse_mean",
+    stage: str = CHAMPION_ALIAS,
+    data_sha256: Optional[str] = None,
+    testset: Optional[List] = None,
 ) -> Dict[str, Any]:
     """
-    Find the best model and register it to the Model Registry.
-    
-    TODO: Implement this function that:
-    
-    1. Finds the best run using find_best_run()
-    2. Registers the model using register_model()
-    3. Transitions to the specified stage using transition_model_stage()
-    4. Returns information about the registered model
-    
+    Register the best model, and promote it if it beats the current champion.
+
+    The best run is chosen by cross-validation. The test set only decides
+    whether it replaces the champion.
+
     Args:
         experiment_name: Name of the MLflow experiment
         model_name: Name for the registered model
-        metric: Metric to optimize (default: 'rmse')
-        stage: Stage to transition to (default: 'Production')
-        
+        metric: Metric to choose the best run by
+        stage: Alias of the version in use
+        data_sha256: Data the runs must have used. Defaults to that of the newest run
+        testset: Current test set, needed when the data has changed since the
+            champion was trained
+
     Returns:
-        Dictionary with registration info:
-        {
-            'run_id': str,
-            'model_name': str,
-            'version': str,
-            'stage': str,
-            'metrics': dict
-        }
-        
-    Example:
-        result = register_best_model()
-        print(f"Registered {result['model_name']} v{result['version']}")
+        Dictionary with run_id, model_name, version, metrics, promoted (bool),
+        reason, and stage (None if the version was not promoted)
+
+    Raises:
+        RegistryError: If there is no valid run, or the champion cannot be compared
     """
-    # TODO 4a: best_run = tìm run tốt nhất bằng find_best_run, truyền experiment_name, metric
+    best_run = find_best_run(experiment_name, metric, data_sha256=data_sha256)
+    champion = get_production_model(model_name, stage)
+    new_rmse = best_run["metrics"]["test_rmse"]
 
-    # Registering the same run twice would only create a duplicate version
-    version = find_registered_version(best_run["run_id"], model_name)
-    if version is None:
-        version = register_model(best_run["run_id"], model_name)
+    if champion is None:
+        promote, reason = True, "there was no champion"
+    elif champion["run_id"] == best_run["run_id"]:
+        promote, reason = False, "it is already the champion"
+    else:
+        old_rmse = _champion_rmse(champion, best_run, testset)
+        promote = new_rmse < old_rmse - MIN_IMPROVEMENT
+        reason = f"test RMSE {new_rmse:.6f}, champion v{champion['version']} {old_rmse:.6f}"
 
-    # TODO 4b: đưa version này lên stage bằng transition_model_stage
+    version = register_model(best_run["run_id"], model_name)
+    if promote:
+        transition_model_stage(model_name, version, stage)
+    logger.info(f"{model_name} v{version} {'promoted' if promote else 'not promoted'}: {reason}")
 
+    is_champion = promote or (champion is not None and champion["run_id"] == best_run["run_id"])
     return {
         "run_id": best_run["run_id"],
         "model_name": model_name,
         "version": version,
-        "stage": stage,
+        "stage": stage if is_champion else None,
         "metrics": best_run["metrics"],
+        "promoted": promote,
+        "reason": reason,
     }
-
-
-# =============================================================================
-# Helper Functions (PROVIDED)
-# =============================================================================
-def find_registered_version(run_id: str, model_name: str) -> Optional[str]:
-    """
-    Find the version of a model that was registered from a run.
-    
-    Args:
-        run_id: MLflow run ID
-        model_name: Name of the registered model
-        
-    Returns:
-        Version number, or None if the run is not registered yet
-    """
-    versions = MlflowClient().search_model_versions(f"name = '{model_name}'")
-    return next((v.version for v in versions if v.run_id == run_id), None)
 
 
 def list_registered_models() -> List[Dict[str, Any]]:
     """
     List all registered models.
-    
+
     Returns:
-        List of model information dictionaries
+        List with the name, aliases and versions of each model
     """
     client = MlflowClient()
-    models = client.search_registered_models()
-    
     return [
         {
             "name": model.name,
-            "latest_versions": [
-                {
-                    "version": v.version,
-                    "stage": v.current_stage,
-                    "run_id": v.run_id,
-                }
-                for v in model.latest_versions
-            ]
+            "aliases": {alias: str(v) for alias, v in model.aliases.items()},
+            "versions": [
+                {"version": str(v.version), "run_id": v.run_id}
+                for v in client.search_model_versions(f"name = '{model.name}'")
+            ],
         }
-        for model in models
+        for model in client.search_registered_models()
     ]
-
-
-def get_production_model(model_name: str) -> Optional[Dict[str, Any]]:
-    """
-    Get the current production version of a model.
-    
-    Args:
-        model_name: Name of the registered model
-        
-    Returns:
-        Dictionary with model info or None if not found
-    """
-    client = MlflowClient()
-    
-    try:
-        versions = client.get_latest_versions(model_name, stages=["Production"])
-        if versions:
-            v = versions[0]
-            return {
-                "name": model_name,
-                "version": v.version,
-                "stage": v.current_stage,
-                "run_id": v.run_id,
-            }
-    except Exception as e:
-        logger.error(f"Error getting production model: {e}")
-    
-    return None
-
-
-def compare_runs(
-    experiment_name: str = MLFLOW_EXPERIMENT_NAME,
-    metric: str = "rmse",
-    top_n: int = 5
-) -> List[Dict[str, Any]]:
-    """
-    Get top N runs from an experiment.
-    
-    Args:
-        experiment_name: Name of the experiment
-        metric: Metric to sort by
-        top_n: Number of runs to return
-        
-    Returns:
-        List of run information sorted by metric
-    """
-    client = MlflowClient()
-    experiment = client.get_experiment_by_name(experiment_name)
-    
-    if experiment is None:
-        return []
-    
-    runs = client.search_runs(
-        experiment_ids=[experiment.experiment_id],
-        order_by=[f"metrics.{metric} ASC"],
-        max_results=top_n
-    )
-    
-    return [
-        {
-            "run_id": run.info.run_id,
-            "metrics": run.data.metrics,
-            "params": run.data.params,
-        }
-        for run in runs
-    ]
-
-
-# =============================================================================
-# Main execution for testing
-# =============================================================================
-if __name__ == "__main__":
-    print("Testing Registry Module")
-    print("=" * 50)
-    
-    # Test helper functions
-    print("\nRegistered models:", list_registered_models())
-    
-    # After implementing TODO functions, test:
-    # result = register_best_model()
-    # print(f"Registered: {result}")
-    
-    print("\nRegistry module loaded successfully.")
-    print("Implement TODO functions and test after running experiments.")

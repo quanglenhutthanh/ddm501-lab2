@@ -1,267 +1,247 @@
 """
 Experiment Runner - Run multiple experiments for hyperparameter tuning.
 
-This script runs multiple experiments with different configurations
-and logs all results to MLflow for comparison.
-
-TODO: Complete the functions marked with TODO.
+This script runs every configuration in EXPERIMENT_CONFIGS, logs the results to
+MLflow, and exports them from MLflow to reports/ for the experiment report.
 
 Usage:
     python -m experiments.run_experiments
+    python -m experiments.run_experiments --export-only
 """
 
+import argparse
 import logging
-from datetime import datetime
+import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Union
 
 import mlflow
+import pandas as pd
 
-from pipeline.config import EXPERIMENT_CONFIGS, MLFLOW_TRACKING_URI
-from pipeline.data_ingestion import load_and_split
-from pipeline.training import setup_mlflow, train_with_config
-from pipeline.evaluation import evaluate_model
-from pipeline.registry import compare_runs
-
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+from pipeline.config import (
+    ARTIFACTS_DIR,
+    EXPERIMENT_CONFIGS,
+    MLFLOW_EXPERIMENT_NAME,
+    MLFLOW_TRACKING_URI,
+    REPORTS_DIR,
 )
+from pipeline.data_ingestion import load_and_split
+from pipeline.evaluation import evaluate_model
+from pipeline.logs import configure_logging
+from pipeline.registry import compare_runs
+from pipeline.training import flatten_params, setup_mlflow, train_with_config
+
 logger = logging.getLogger(__name__)
 
-EXPERIMENT_NAME = "hyperparameter-tuning"
-
-# The report section between these markers is regenerated on every run
-REPORT_START = "<!-- results:start -->"
-REPORT_END = "<!-- results:end -->"
-
-
-def describe_params(config: Dict[str, Any]) -> str:
-    """Describe the hyperparameters of a config in one short line."""
-    parts = []
-    for key, value in config.items():
-        if key == "sim_options":
-            parts.append(f"sim={value['name']}")
-            parts.append("user-based" if value.get("user_based", True) else "item-based")
-        elif key not in ("model_type", "random_state"):
-            parts.append(f"{key}={value}")
-    return ", ".join(parts)
+RUN_SOURCE = "experiments"
+EXPORT_METRICS = [
+    "cv_rmse_mean", "cv_rmse_std", "cv_mae_mean", "cv_mae_std",
+    "test_rmse", "test_mae", "test_coverage", "fit_time_seconds", "model_size_mb",
+]
 
 
-def make_run_name(config: Dict[str, Any]) -> str:
-    """Build a readable run name, e.g. 'svd_n_factors=50_n_epochs=20'."""
-    return f"{config['model_type']}_{describe_params(config).replace(', ', '_')}"
+def get_run_name(config: Dict[str, Any]) -> str:
+    """Describe a configuration, for example 'svd n_factors=50 n_epochs=20'."""
+    params = {name: value for name, value in config.items() if name != "model_type"}
+    parts = [f"{name.split('.')[-1]}={value}" for name, value in flatten_params(params).items()]
+    return " ".join([config["model_type"], *parts])
 
 
-# =============================================================================
-# TODO 1: Implement run_single_experiment function
-# =============================================================================
 def run_single_experiment(
     trainset: Any,
     testset: Any,
     config: Dict[str, Any],
-    experiment_name: str = EXPERIMENT_NAME
+    experiment_name: str = MLFLOW_EXPERIMENT_NAME,
+    data_sha256: str = "unknown",
 ) -> Dict[str, Any]:
     """
     Run a single experiment with the given configuration.
-    
-    TODO: Implement this function that:
-    1. Sets the MLflow experiment
-    2. Extracts model_type from config
-    3. Trains the model using train_model()
-    4. Evaluates the model using evaluate_model()
-    5. Returns experiment results
-    
+
     Args:
         trainset: Training data
         testset: Test data
         config: Configuration dictionary with model_type and hyperparameters
         experiment_name: Name of the MLflow experiment
-        
+        data_sha256: SHA-256 of the raw data, stored as a run tag
+
     Returns:
-        Dictionary with experiment results:
-        {
-            'config': dict,
-            'run_id': str,
-            'metrics': dict
-        }
+        Dictionary with config, run_id and metrics. The metrics are those of the
+        MLflow run: cv_rmse_mean, test_rmse and so on
     """
     mlflow.set_experiment(experiment_name)
-
     model, run_id = train_with_config(
-        trainset, {**config, "run_name": make_run_name(config)}
+        trainset,
+        config,
+        run_name=get_run_name(config),
+        tags={"data_sha256": data_sha256, "run_source": RUN_SOURCE},
     )
-    metrics = evaluate_model(model, testset, run_id)
+    evaluate_model(model, testset, run_id)
+    return {"config": config, "run_id": run_id, "metrics": mlflow.get_run(run_id).data.metrics}
 
-    return {"config": config, "run_id": run_id, "metrics": metrics}
 
-
-# =============================================================================
-# TODO 2: Implement run_all_experiments function
-# =============================================================================
 def run_all_experiments(
     configs: List[Dict[str, Any]] = EXPERIMENT_CONFIGS,
-    experiment_name: str = EXPERIMENT_NAME
+    experiment_name: str = MLFLOW_EXPERIMENT_NAME
 ) -> List[Dict[str, Any]]:
     """
-    Run all experiments defined in configs.
-    
-    TODO: Implement this function that:
-    1. Loads data once (for efficiency)
-    2. Iterates through all configs
-    3. Runs each experiment using run_single_experiment()
-    4. Collects and returns all results
-    
+    Run all experiments defined in configs, on the same split and the same folds.
+
+    A failed experiment is recorded, and the remaining ones still run.
+
     Args:
         configs: List of configuration dictionaries
         experiment_name: Name of the MLflow experiment
-        
+
     Returns:
-        List of experiment results
+        List of experiment results; failed ones have 'error' instead of 'metrics'
     """
-    logger.info(f"Running {len(configs)} experiments...")
-    trainset, testset, _ = load_and_split()
+    trainset, testset, stats = load_and_split()
 
     results = []
-    for i, config in enumerate(configs, 1):
-        logger.info(f"Experiment {i}/{len(configs)}: {config}")
+    for number, config in enumerate(configs, 1):
+        logger.info(f"Experiment {number}/{len(configs)}: {get_run_name(config)}")
         try:
-            results.append(
-                run_single_experiment(trainset, testset, config, experiment_name)
-            )
+            results.append(run_single_experiment(
+                trainset, testset, config, experiment_name, stats["data_sha256"]
+            ))
         except Exception as e:
-            # One bad configuration must not stop the others
-            logger.exception(f"Experiment {i} failed")
-            results.append({"config": config, "error": str(e)})
-
+            logger.exception("Experiment failed")
+            results.append({"config": config, "error": f"{type(e).__name__}: {e}"})
     return results
 
 
-# =============================================================================
-# TODO 3: Implement generate_experiment_report function
-# =============================================================================
 def generate_experiment_report(
     results: List[Dict[str, Any]],
-    output_path: str = "experiment_report.md"
+    output_path: Union[str, Path] = ARTIFACTS_DIR / "experiment_summary.md"
 ) -> str:
     """
-    Generate a markdown report from experiment results.
-    
-    TODO: Implement this function that creates a markdown report with:
-    1. Summary statistics
-    2. Table of all experiments with metrics
-    3. Best performing model details
-    4. Recommendations
-    
+    Generate a short markdown summary of the results, best model first.
+
+    The analysis is in reports/EXPERIMENT_REPORT.md, which is written by hand.
+
     Args:
         results: List of experiment results
-        output_path: Path to save the report
-        
+        output_path: Path to save the summary
+
     Returns:
-        Report content as string
+        Summary as string
     """
     successful = sorted(
-        (r for r in results if "metrics" in r), key=lambda r: r["metrics"]["rmse"]
+        (r for r in results if "metrics" in r), key=lambda r: r["metrics"]["cv_rmse_mean"]
     )
     failed = [r for r in results if "error" in r]
 
     lines = [
-        REPORT_START,
-        f"Generated: {datetime.now():%Y-%m-%d %H:%M:%S}",
+        "# Experiment Summary",
         "",
-        "### Summary",
+        f"{len(results)} experiments, {len(successful)} successful, {len(failed)} failed.",
         "",
-        f"- Total experiments: {len(results)}",
-        f"- Successful: {len(successful)}",
-        f"- Failed: {len(failed)}",
-        "",
-        "### Results (best RMSE first)",
-        "",
-        "| # | Model | Parameters | RMSE | MAE | MAPE (%) | Coverage (%) |",
-        "|---|-------|------------|------|-----|----------|--------------|",
+        "| Experiment | CV RMSE | CV std | CV MAE | Test RMSE | Test MAE | Fit time (s) |",
+        "|---|---|---|---|---|---|---|",
     ]
-    for i, r in enumerate(successful, 1):
-        m = r["metrics"]
+    for result in successful:
+        m = result["metrics"]
         lines.append(
-            f"| {i} | {r['config']['model_type']} | {describe_params(r['config'])} "
-            f"| {m['rmse']:.4f} | {m['mae']:.4f} | {m.get('mape', float('nan')):.2f} "
-            f"| {m['coverage']:.2f} |"
+            f"| {get_run_name(result['config'])} | {m['cv_rmse_mean']:.4f} | {m['cv_rmse_std']:.4f} "
+            f"| {m['cv_mae_mean']:.4f} | {m['test_rmse']:.4f} | {m['test_mae']:.4f} "
+            f"| {m['fit_time_seconds']:.2f} |"
         )
-
-    if successful:
-        best = successful[0]
-        lines += [
-            "",
-            "### Best model",
-            "",
-            f"- Model: {best['config']['model_type']} ({describe_params(best['config'])})",
-            f"- RMSE: {best['metrics']['rmse']:.4f}",
-            f"- MAE: {best['metrics']['mae']:.4f}",
-            f"- Run ID: `{best['run_id']}`",
-        ]
     if failed:
-        lines += ["", "### Failed experiments", ""]
-        lines += [f"- {r['config']}: {r['error']}" for r in failed]
-    lines.append(REPORT_END)
-    section = "\n".join(lines)
+        lines += ["", "## Failed", ""]
+        lines += [f"- {get_run_name(r['config'])}: {r['error']}" for r in failed]
 
-    # Replace only the generated section, keep the analysis written by hand
-    path = Path(output_path)
-    content = path.read_text(encoding="utf-8") if path.exists() else ""
-    if REPORT_START in content and REPORT_END in content:
-        before, rest = content.split(REPORT_START, 1)
-        content = before + section + rest.split(REPORT_END, 1)[1]
-    else:
-        content = f"# Experiment Report\n\n{section}\n\n{content}"
-    path.write_text(content, encoding="utf-8")
-
+    content = "\n".join(lines) + "\n"
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(content)
     return content
 
 
-# =============================================================================
-# Main Execution
-# =============================================================================
-def main():
-    """Run all experiments and generate report."""
-    
-    logger.info("=" * 60)
-    logger.info("Starting Experiment Runner")
-    logger.info("=" * 60)
-    
-    # Setup MLflow
+def export_experiments(
+    output_dir: Union[str, Path] = REPORTS_DIR, experiment_name: str = MLFLOW_EXPERIMENT_NAME
+) -> pd.DataFrame:
+    """
+    Export the experiments from MLflow to experiments.csv and fold_metrics.csv.
+
+    If an experiment was run several times, its newest finished run is used.
+
+    Args:
+        output_dir: Folder to write to
+        experiment_name: Name of the MLflow experiment
+
+    Returns:
+        The table written to experiments.csv, best model first
+    """
+    runs = mlflow.search_runs(
+        experiment_names=[experiment_name],
+        filter_string=f"tags.run_source = '{RUN_SOURCE}' and attributes.status = 'FINISHED'",
+        order_by=["attributes.start_time DESC"],
+    )
+    if runs.empty:
+        raise ValueError(f"No finished experiments found in '{experiment_name}'")
+    runs = runs.drop_duplicates("tags.mlflow.runName")
+
+    table = pd.DataFrame({
+        "run_name": runs["tags.mlflow.runName"],
+        "model_type": runs["params.model_type"],
+        **{name: runs[f"metrics.{name}"] for name in EXPORT_METRICS},
+        **{
+            column[len("params."):]: runs[column]
+            for column in sorted(runs.columns)
+            if column.startswith("params.") and column != "params.model_type"
+        },
+        "run_id": runs["run_id"],
+        "data_sha256": runs["tags.data_sha256"],
+        "git_commit": runs["tags.git_commit"],
+    }).sort_values("cv_rmse_mean")
+
+    folds = []
+    with tempfile.TemporaryDirectory() as folder:
+        for row in table.itertuples():
+            path = mlflow.artifacts.download_artifacts(
+                run_id=row.run_id,
+                artifact_path="cv_results/fold_metrics.csv",
+                dst_path=str(Path(folder) / row.run_id),
+            )
+            folds.append(pd.read_csv(path).assign(run_name=row.run_name))
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    table.to_csv(output_dir / "experiments.csv", index=False)
+    pd.concat(folds)[["run_name", "fold", "rmse", "mae"]].to_csv(
+        output_dir / "fold_metrics.csv", index=False
+    )
+    return table
+
+
+def main() -> int:
+    """Run all experiments and export the results. Returns the exit code."""
+    parser = argparse.ArgumentParser(description="Run the hyperparameter experiments")
+    parser.add_argument(
+        "--export-only", action="store_true", help="Only export existing results from MLflow"
+    )
+    args = parser.parse_args()
+    configure_logging()
+
     setup_mlflow()
-    
-    # Run experiments
-    results = run_all_experiments(EXPERIMENT_CONFIGS, EXPERIMENT_NAME)
-    
-    # Generate report
-    generate_experiment_report(results, "experiment_report.md")
-    
-    # Print summary
-    logger.info("\n" + "=" * 60)
-    logger.info("Experiment Summary")
-    logger.info("=" * 60)
-    
-    successful = [r for r in results if 'metrics' in r]
-    if successful:
-        best = min(successful, key=lambda x: x['metrics'].get('rmse', float('inf')))
-        logger.info(f"Total experiments: {len(results)}")
-        logger.info(f"Successful: {len(successful)}")
-        logger.info(f"Best RMSE: {best['metrics']['rmse']:.4f}")
-        logger.info(f"Best config: {best['config']}")
-    
-    # Compare top runs
-    logger.info("\nTop 5 runs:")
-    top_runs = compare_runs(EXPERIMENT_NAME, metric="rmse", top_n=5)
-    for i, run in enumerate(top_runs, 1):
-        logger.info(f"  {i}. RMSE={run['metrics'].get('rmse', float('nan')):.4f} - {run['params']}")
-    
-    logger.info("\nReport saved to: experiment_report.md")
-    logger.info(f"View experiments in MLflow UI: {MLFLOW_TRACKING_URI}")
-    
-    return results
+    failed = 0
+    if not args.export_only:
+        results = run_all_experiments()
+        failed = sum("error" in result for result in results)
+        print("\n" + generate_experiment_report(results))
+
+        print("Best runs in MLflow:")
+        for position, run in enumerate(compare_runs(top_n=5), 1):
+            name = run["tags"].get("mlflow.runName")
+            print(f"  {position}. CV RMSE={run['metrics']['cv_rmse_mean']:.4f}  {name}")
+
+    if args.export_only or failed < len(results):
+        table = export_experiments()
+        print(f"\nExported {len(table)} experiments to {REPORTS_DIR}")
+    print(f"MLflow: {MLFLOW_TRACKING_URI}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

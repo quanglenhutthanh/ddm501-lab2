@@ -7,30 +7,25 @@ This module handles:
 - Logging metrics to MLflow
 - Creating evaluation visualizations
 
-TODO: Complete the functions marked with TODO.
+The test set is used for reporting and for the promotion check in registry.py.
+Models are chosen by cross-validation, never by these metrics.
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import matplotlib
-import mlflow
-import numpy as np
 
-matplotlib.use("Agg")  # Draw to files only: servers and Airflow have no screen
+matplotlib.use("Agg")  # No display in containers and scheduled tasks
+
 import matplotlib.pyplot as plt  # noqa: E402
-from surprise import accuracy
+import mlflow  # noqa: E402
+import numpy as np  # noqa: E402
+from surprise import accuracy  # noqa: E402
 
-from pipeline.config import ARTIFACTS_DIR
-
-# Setup logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-# =============================================================================
-# TODO 1: Implement evaluate_model function
-# =============================================================================
 def evaluate_model(
     model: Any,
     testset: List,
@@ -39,107 +34,78 @@ def evaluate_model(
 ) -> Dict[str, float]:
     """
     Evaluate model and log metrics to MLflow.
-    
-    TODO: Implement this function with the following requirements:
-    
-    1. Make predictions using model.test(testset)
-    2. Calculate RMSE and MAE using surprise.accuracy
-    3. If log_to_mlflow is True:
-       - Resume the MLflow run using the run_id
-       - Log RMSE and MAE as metrics
-       - Create and log evaluation plots
-    4. Return dictionary with metrics
-    
+
     Args:
         model: Trained Surprise model
         testset: Test set as list of (user, item, rating) tuples
         run_id: MLflow run ID to log metrics to
         log_to_mlflow: Whether to log metrics to MLflow
-        
+
     Returns:
-        Dictionary with evaluation metrics {'rmse': float, 'mae': float}
-        
+        Dictionary with 'rmse', 'mae' and the values of calculate_additional_metrics().
+        In MLflow the names start with 'test_', to tell them from the CV metrics.
+
+    Raises:
+        ValueError: If the test set is empty
+
     Example:
         metrics = evaluate_model(model, testset, run_id)
         print(f"RMSE: {metrics['rmse']:.4f}")
     """
-    if log_to_mlflow and not run_id:
-        # start_run(run_id=None) would silently create a new run
-        raise ValueError("run_id is required when log_to_mlflow is True")
+    if not testset:
+        raise ValueError("The test set is empty")
 
     logger.info("Evaluating model...")
     predictions = model.test(testset)
-
-    rmse = accuracy.rmse(predictions, verbose=False)
-    mae = accuracy.mae(predictions, verbose=False)
-
-    metrics = {"rmse": rmse, "mae": mae, **calculate_additional_metrics(predictions)}
+    metrics = {
+        "rmse": float(accuracy.rmse(predictions, verbose=False)),
+        "mae": float(accuracy.mae(predictions, verbose=False)),
+        **calculate_additional_metrics(predictions),
+    }
 
     if log_to_mlflow:
-        # Reopen the training run so params and metrics stay together
+        # Resumes the training run; an error in this block marks it as FAILED
         with mlflow.start_run(run_id=run_id):
-            mlflow.log_metrics(metrics)
+            mlflow.log_metrics({f"test_{name}": value for name, value in metrics.items()})
+            for name, create_plot in (
+                ("prediction_distribution", create_prediction_distribution_plot),
+                ("error_by_rating", create_error_by_rating_plot),
+            ):
+                figure = create_plot(predictions)
+                mlflow.log_figure(figure, f"plots/{name}.png")
+                plt.close(figure)
 
-            plots = {
-                "prediction_distribution.png": create_prediction_distribution_plot,
-                "error_by_rating.png": create_error_by_rating_plot,
-            }
-            for file_name, create_plot in plots.items():
-                fig = create_plot(predictions)
-                mlflow.log_figure(fig, f"plots/{file_name}")
-                plt.close(fig)
-
-    logger.info(f"Evaluation complete. RMSE={rmse:.4f}, MAE={mae:.4f}")
+    logger.info(f"Evaluation complete. RMSE={metrics['rmse']:.4f}, MAE={metrics['mae']:.4f}")
     return metrics
 
 
-# =============================================================================
-# TODO 2: Implement calculate_additional_metrics function
-# =============================================================================
 def calculate_additional_metrics(predictions: List) -> Dict[str, float]:
     """
     Calculate additional evaluation metrics beyond RMSE and MAE.
-    
-    TODO: Implement this function that calculates:
-    1. Mean Squared Error (MSE)
-    2. Mean Absolute Percentage Error (MAPE) - if applicable
-    3. Coverage (percentage of user-item pairs that can be predicted)
-    4. Any other relevant metrics
-    
+
     Args:
         predictions: List of Surprise Prediction objects
-        
+
     Returns:
-        Dictionary with additional metrics
-        
-    Hints:
-        - Each prediction has: prediction.r_ui (actual) and prediction.est (predicted)
-        - Be careful with division by zero for MAPE
+        Dictionary with:
+        - mse: mean squared error
+        - mape: mean absolute percentage error (ratings are never 0)
+        - coverage: share of pairs the model could predict itself, in percent.
+          For the others Surprise falls back to the global mean
     """
-    if not predictions:
-        raise ValueError("No predictions to evaluate")
-
-    actuals = np.array([pred.r_ui for pred in predictions])
+    actual = np.array([pred.r_ui for pred in predictions])
     estimated = np.array([pred.est for pred in predictions])
-    # Surprise falls back to the mean rating when it cannot predict a pair
-    impossible = sum(pred.details.get("was_impossible", False) for pred in predictions)
+    impossible = [bool(pred.details.get("was_impossible")) for pred in predictions]
 
-    metrics = {
-        "mse": float(np.mean((actuals - estimated) ** 2)),
-        "coverage": 100 * (1 - impossible / len(predictions)),
-        "n_predictions": len(predictions),
+    return {
+        "mse": float(np.mean((actual - estimated) ** 2)),
+        "mape": float(np.mean(np.abs(actual - estimated) / actual) * 100),
+        "coverage": float(100 * (1 - np.mean(impossible))),
     }
-
-    non_zero = actuals != 0
-    if non_zero.any():
-        errors = np.abs(actuals[non_zero] - estimated[non_zero]) / actuals[non_zero]
-        metrics["mape"] = float(errors.mean() * 100)
-
-    return metrics
 
 
 # =============================================================================
-# Visualization Functions (PROVIDED)
+# Visualization Functions
 # =============================================================================
 def create_prediction_distribution_plot(predictions: List) -> plt.Figure:
     """
@@ -218,45 +184,3 @@ def create_error_by_rating_plot(predictions: List) -> plt.Figure:
     ax.axhline(y=0, color='r', linestyle='--', alpha=0.5)
     
     return fig
-
-
-def save_evaluation_report(metrics: Dict, filepath: str) -> None:
-    """
-    Save evaluation metrics to a text file.
-    
-    Args:
-        metrics: Dictionary of metrics
-        filepath: Path to save the report
-    """
-    with open(filepath, 'w') as f:
-        f.write("Model Evaluation Report\n")
-        f.write("=" * 40 + "\n\n")
-        
-        for name, value in metrics.items():
-            if isinstance(value, float):
-                f.write(f"{name}: {value:.4f}\n")
-            else:
-                f.write(f"{name}: {value}\n")
-    
-    logger.info(f"Evaluation report saved to {filepath}")
-
-
-# =============================================================================
-# Main execution for testing
-# =============================================================================
-if __name__ == "__main__":
-    print("Testing Evaluation Module")
-    print("=" * 50)
-    
-    # This will work after training.py is implemented
-    # from pipeline.data_ingestion import load_and_split
-    # from pipeline.training import train_model, setup_mlflow
-    # 
-    # setup_mlflow()
-    # trainset, testset, _ = load_and_split()
-    # model, run_id = train_model(trainset, model_type="svd", n_factors=50)
-    # metrics = evaluate_model(model, testset, run_id)
-    # print(f"Metrics: {metrics}")
-    
-    print("Evaluation module loaded successfully.")
-    print("Implement the TODO functions and test with the training module.")

@@ -3,7 +3,7 @@ MLflow Setup Script.
 
 This script helps set up MLflow for the project:
 1. Verifies MLflow installation
-2. Creates experiment
+2. Creates a separate experiment, so the check does not mix with real results
 3. Tests tracking functionality
 
 Usage:
@@ -15,8 +15,6 @@ import os
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from pipeline.config import MLFLOW_TRACKING_URI  # noqa: E402
 
 
 def check_mlflow_installation():
@@ -30,7 +28,7 @@ def check_mlflow_installation():
         return False
 
 
-def setup_tracking_uri(uri: str = MLFLOW_TRACKING_URI):
+def setup_tracking_uri(uri: str = "http://localhost:5000"):
     """Set up MLflow tracking URI."""
     import mlflow
     
@@ -45,11 +43,11 @@ def setup_tracking_uri(uri: str = MLFLOW_TRACKING_URI):
     except Exception as e:
         print(f"✗ Cannot connect to MLflow server: {e}")
         print("  Make sure MLflow server is running:")
-        print("  ./scripts/start_mlflow.sh")
+        print("  mlflow ui --host 0.0.0.0 --port 5000")
         return False
 
 
-def create_experiment(name: str = "movie-rating-prediction"):
+def create_experiment(name: str = "setup-check"):
     """Create or get experiment."""
     import mlflow
     
@@ -109,7 +107,7 @@ def main():
     
     # Step 2: Setup tracking URI
     print("\n[Step 2] Setting up tracking URI...")
-    uri = MLFLOW_TRACKING_URI
+    uri = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
     
     # Try local file-based tracking if server not available
     if not setup_tracking_uri(uri):
@@ -130,8 +128,8 @@ def main():
     print("Setup Complete!")
     print("=" * 60)
     print("\nNext steps:")
-    print("1. Start MLflow server: ./scripts/start_mlflow.sh")
-    print(f"2. Open browser: {MLFLOW_TRACKING_URI}")
+    print("1. Start MLflow UI: mlflow ui --port 5000")
+    print("2. Open browser: http://localhost:5000")
     print("3. Run experiments: python -m experiments.run_experiments")
 
 

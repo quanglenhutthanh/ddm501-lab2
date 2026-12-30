@@ -3,24 +3,66 @@ Data Preprocessing Stage for ML Pipeline.
 
 This module handles:
 - Data cleaning
-- Feature engineering (if needed)
-- Data transformation
+- Saving and loading the train/test split shared by the Airflow tasks
+- Statistics of the training data
 
-For the Surprise library recommendation system, 
-most preprocessing is handled internally.
-This file is provided as a template for more complex scenarios.
-
-This file is PROVIDED - no TODOs required.
+There is no feature engineering: collaborative filtering learns only from
+(user, movie, rating) triples, and the models build their own latent features.
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
+import pandas as pd
 
-# Setup logging
-logging.basicConfig(level=logging.INFO)
+from pipeline.data_ingestion import (
+    PathLike,
+    build_dataset,
+    build_testset,
+    split_ratings,
+    write_atomic,
+)
+from pipeline.exceptions import DataValidationError
+
 logger = logging.getLogger(__name__)
+
+TRAIN_FILE = "train.csv"
+TEST_FILE = "test.csv"
+
+
+def clean_ratings(ratings: pd.DataFrame) -> pd.DataFrame:
+    """
+    Keep the three columns the models use, trim IDs and sort the rows.
+
+    Sorting makes the split depend on the ratings only, not on their order in the file.
+    """
+    cleaned = ratings[["user_id", "movie_id", "rating"]].copy()
+    for column in ("user_id", "movie_id"):
+        cleaned[column] = cleaned[column].str.strip()
+    cleaned["rating"] = cleaned["rating"].astype(float)
+    return cleaned.sort_values(["user_id", "movie_id"], kind="stable").reset_index(drop=True)
+
+
+def save_split(ratings: pd.DataFrame, output_dir: PathLike) -> Path:
+    """Clean and split validated ratings, and save both parts as CSV files."""
+    output_dir = Path(output_dir)
+    train, test = split_ratings(clean_ratings(ratings))
+    for name, part in ((TRAIN_FILE, train), (TEST_FILE, test)):
+        write_atomic(output_dir / name, part.to_csv(index=False).encode())
+    return output_dir
+
+
+def _read_part(path: Path) -> pd.DataFrame:
+    return pd.read_csv(path, dtype={"user_id": str, "movie_id": str, "rating": float})
+
+
+def load_split(split_dir: PathLike) -> Tuple[Any, List]:
+    """Load the files written by save_split() as (trainset, testset)."""
+    split_dir = Path(split_dir)
+    trainset = build_dataset(_read_part(split_dir / TRAIN_FILE)).build_full_trainset()
+    return trainset, build_testset(_read_part(split_dir / TEST_FILE))
 
 
 def validate_trainset(trainset: Any) -> Dict[str, Any]:
@@ -84,8 +126,8 @@ def validate_testset(testset: List) -> Dict[str, Any]:
         validation_report["issues"].append("Too few test ratings (< 10)")
     
     # Check for missing values
-    for uid, iid, rating in testset[:100]:  # Sample check
-        if rating is None:
+    for _, _, rating in testset:
+        if rating is None or np.isnan(rating):
             validation_report["is_valid"] = False
             validation_report["issues"].append("Missing ratings found")
             break
@@ -185,6 +227,9 @@ def preprocess_data(trainset: Any, testset: List) -> Dict[str, Any]:
         
     Returns:
         Dictionary with all preprocessing results
+
+    Raises:
+        DataValidationError: If the training or test set is not usable
     """
     logger.info("Starting data preprocessing...")
     
@@ -202,24 +247,9 @@ def preprocess_data(trainset: Any, testset: List) -> Dict[str, Any]:
         report["testset_validation"]["is_valid"]
     )
     
-    logger.info(f"Preprocessing completed. Success: {report['preprocessing_successful']}")
+    if not report["preprocessing_successful"]:
+        issues = report["trainset_validation"]["issues"] + report["testset_validation"]["issues"]
+        raise DataValidationError("Preprocessing failed: " + "; ".join(issues))
+
+    logger.info("Preprocessing completed")
     return report
-
-
-# =============================================================================
-# Main execution for testing
-# =============================================================================
-if __name__ == "__main__":
-    from pipeline.data_ingestion import load_and_split
-    
-    print("Testing Preprocessing Module")
-    print("=" * 50)
-    
-    trainset, testset, _ = load_and_split()
-    report = preprocess_data(trainset, testset)
-    
-    print(f"\nPreprocessing Report:")
-    print(f"  - Successful: {report['preprocessing_successful']}")
-    print(f"  - Mean rating: {report['rating_distribution']['mean']:.2f}")
-    print(f"  - Ratings per user: {report['user_activity']['mean_ratings_per_user']:.1f}")
-    print(f"  - Ratings per item: {report['item_popularity']['mean_ratings_per_item']:.1f}")
