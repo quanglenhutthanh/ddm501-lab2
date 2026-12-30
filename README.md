@@ -94,6 +94,8 @@ pip install -r requirements.txt
 export MLFLOW_TRACKING_URI=sqlite:///mlflow.db
 ```
 
+To run an MLflow server without Docker, use `./scripts/start_mlflow.sh` in a second terminal and set `MLFLOW_TRACKING_URI=http://localhost:5001`. Another port can be chosen with `MLFLOW_PORT`.
+
 To use the MLflow server from Docker instead, set `MLFLOW_TRACKING_URI=http://localhost:5000` (or your `MLFLOW_PORT`).
 
 ### Run the pipeline
@@ -198,7 +200,8 @@ The ports and passwords of the Docker services are in `.env`.
 ├── docker/                   # Images for Airflow and MLflow, database setup
 ├── scripts/
 │   ├── create_env.sh         # Creates .env
-│   └── setup_mlflow.py       # Checks the connection to MLflow
+│   ├── setup_mlflow.py       # Checks the connection to MLflow
+│   └── start_mlflow.sh       # MLflow server without Docker
 ├── docker-compose.yml
 └── requirements.txt
 ```

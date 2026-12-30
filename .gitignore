@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 venv/
 .venv/
+venv-airflow/
+scratch/
 
 # Secrets
 .env
@@ -21,6 +23,7 @@ htmlcov/
 # MLflow
 mlruns/
 mlartifacts/
+mlflow-data/
 *.db
 
 # Airflow
