@@ -3,7 +3,7 @@ MLflow Setup Script.
 
 This script helps set up MLflow for the project:
 1. Verifies MLflow installation
-2. Creates experiment
+2. Creates a separate experiment, so the check does not mix with real results
 3. Tests tracking functionality
 
 Usage:
@@ -47,7 +47,7 @@ def setup_tracking_uri(uri: str = "http://localhost:5000"):
         return False
 
 
-def create_experiment(name: str = "movie-rating-prediction"):
+def create_experiment(name: str = "setup-check"):
     """Create or get experiment."""
     import mlflow
     

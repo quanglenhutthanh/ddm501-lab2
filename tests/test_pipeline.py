@@ -7,7 +7,6 @@ Run tests with:
 """
 
 import pytest
-from unittest.mock import MagicMock, patch
 
 
 class TestDataIngestion:
@@ -57,7 +56,7 @@ class TestPreprocessing:
         report = validate_trainset(trainset)
         
         assert 'is_valid' in report
-        assert report['is_valid'] == True
+        assert report['is_valid'] is True
     
     def test_get_rating_distribution(self):
         """Test rating distribution calculation."""
@@ -92,32 +91,25 @@ class TestTraining:
         assert 'n_factors' in params
         assert 'n_epochs' in params
     
-    # TODO: Add test for train_model after implementation
-    # def test_train_model(self):
-    #     """Test model training."""
-    #     from pipeline.data_ingestion import load_and_split
-    #     from pipeline.training import train_model, setup_mlflow
-    #     
-    #     setup_mlflow()
-    #     trainset, _, _ = load_and_split()
-    #     model, run_id = train_model(trainset, model_type='svd', n_factors=10, n_epochs=5)
-    #     
-    #     assert model is not None
-    #     assert run_id is not None
+    def test_train_model(self, mlflow_db, split):
+        """Test model training."""
+        from pipeline.training import train_model
+
+        model, run_id = train_model(split[0], model_type='svd', n_factors=10, n_epochs=5)
+
+        assert model is not None
+        assert run_id is not None
 
 
 class TestEvaluation:
     """Tests for evaluation module."""
     
-    def test_create_prediction_distribution_plot(self):
+    def test_create_prediction_distribution_plot(self, split):
         """Test plot creation."""
         from pipeline.evaluation import create_prediction_distribution_plot
-        from surprise import SVD, Dataset
-        from surprise.model_selection import train_test_split
-        
-        # Quick training for test
-        data = Dataset.load_builtin('ml-100k')
-        trainset, testset = train_test_split(data, test_size=0.1)
+        from surprise import SVD
+
+        trainset, testset, _ = split
         model = SVD(n_factors=10, n_epochs=5)
         model.fit(trainset)
         predictions = model.test(testset[:100])
@@ -129,7 +121,7 @@ class TestEvaluation:
 class TestRegistry:
     """Tests for registry module."""
     
-    def test_list_registered_models(self):
+    def test_list_registered_models(self, mlflow_db):
         """Test listing registered models."""
         from pipeline.registry import list_registered_models
         
@@ -161,13 +153,40 @@ class TestConfig:
 # =============================================================================
 class TestPipelineIntegration:
     """Integration tests for the complete pipeline."""
-    
+
+    @pytest.fixture
+    def run(self, mlflow_db, monkeypatch):
+        """run_pipeline() writing to the temporary MLflow database."""
+        import mlflow
+        from pipeline import run_pipeline as module
+
+        uri = mlflow.get_tracking_uri()
+        setup = module.setup_mlflow
+        monkeypatch.setattr(module, 'setup_mlflow', lambda: setup(uri))
+        return module.run_pipeline
+
     @pytest.mark.slow
-    def test_full_pipeline(self):
-        """Test running the complete pipeline."""
-        # This test is marked as slow and can be skipped in quick test runs
-        # pytest tests/ -v -m "not slow"
-        pass
+    def test_full_pipeline(self, run):
+        """Two complete runs give the same metrics and one registered version."""
+        first, second = run('all', register=True), run('all', register=True)
+
+        assert set(first['models']) == {'svd', 'nmf', 'knn'}
+        for name, result in first['models'].items():
+            assert result['metrics'] == second['models'][name]['metrics']
+        assert first['registration']['promoted'] is True
+        assert second['registration']['promoted'] is False
+        assert second['registration']['version'] == first['registration']['version']
+
+    def test_bad_data_stops_before_training(self, run, ratings, tmp_path):
+        """No MLflow run is created for invalid ratings."""
+        import mlflow
+        from pipeline.exceptions import DataValidationError
+
+        ratings.loc[0, 'rating'] = 9
+        ratings.to_csv(tmp_path / 'bad.csv', index=False)
+        with pytest.raises(DataValidationError):
+            run('svd', ratings_path=str(tmp_path / 'bad.csv'))
+        assert mlflow.search_runs().empty
 
 
 if __name__ == "__main__":

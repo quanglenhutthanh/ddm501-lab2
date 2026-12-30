@@ -290,8 +290,3 @@ def load_and_split(
     stats["data_sha256"] = compute_sha256(path)
     trainset, testset = split_data(data, test_size, random_state)
     return trainset, testset, stats
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    load_and_split()
